@@ -1,0 +1,1311 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          mkdir -p "$(dirname "app/build.gradle")"
+          cat > "app/build.gradle" <<'EOF_FILE'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'com.mylauncher.desk'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mylauncher.desk'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '1.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { abortOnError false }
+          }
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+              <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.HOME" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Мой стол"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:stateNotNeeded="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/java/com/mylauncher/desk/BlobView.java")"
+          cat > "app/src/main/java/com/mylauncher/desk/BlobView.java" <<'EOF_FILE'
+          package com.mylauncher.desk;
+
+          import android.animation.ValueAnimator;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RadialGradient;
+          import android.graphics.Shader;
+          import android.view.View;
+          import android.view.animation.LinearInterpolator;
+
+          // Живые обои: мягкие цветные пятна, которые медленно плавают
+          public class BlobView extends View {
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final int[] colors;
+              private ValueAnimator animator;
+              private float phase;
+
+              public BlobView(Context context, int first, int second) {
+                  super(context);
+                  colors = new int[]{first, second, first};
+              }
+
+              public void start() {
+                  stop();
+                  animator = ValueAnimator.ofFloat(0f, (float) (Math.PI * 2));
+                  animator.setDuration(24000);
+                  animator.setRepeatCount(ValueAnimator.INFINITE);
+                  animator.setInterpolator(new LinearInterpolator());
+                  animator.addUpdateListener(a -> {
+                      phase = (Float) a.getAnimatedValue();
+                      invalidate();
+                  });
+                  animator.start();
+              }
+
+              public void stop() {
+                  if (animator != null) animator.cancel();
+                  animator = null;
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                  float w = getWidth(), h = getHeight();
+                  if (w == 0 || h == 0) return;
+                  float[][] spots = {{.15f, .18f}, {.90f, .42f}, {.30f, .80f}};
+                  for (int i = 0; i < spots.length; i++) {
+                      float x = w * spots[i][0] + (float) Math.cos(phase + i * 2.1f) * w * .12f;
+                      float y = h * spots[i][1] + (float) Math.sin(phase + i * 2.1f) * h * .06f;
+                      float r = w * .65f;
+                      int c = colors[i] & 0x00FFFFFF;
+                      paint.setShader(new RadialGradient(x, y, r, c | 0x55000000, c, Shader.TileMode.CLAMP));
+                      canvas.drawCircle(x, y, r, paint);
+                  }
+              }
+          }
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/java/com/mylauncher/desk/MainActivity.java")"
+          cat > "app/src/main/java/com/mylauncher/desk/MainActivity.java" <<'EOF_FILE'
+          package com.mylauncher.desk;
+
+          import android.app.Activity;
+          import android.app.ActivityManager;
+          import android.app.AppOpsManager;
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
+          import android.app.Dialog;
+          import android.app.role.RoleManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.content.res.ColorStateList;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.RippleDrawable;
+          import android.net.Uri;
+          import android.os.BatteryManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Process;
+          import android.os.storage.StorageManager;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.text.Editable;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+          import android.view.animation.AlphaAnimation;
+          import android.view.animation.AnimationSet;
+          import android.view.animation.DecelerateInterpolator;
+          import android.view.animation.LayoutAnimationController;
+          import android.view.animation.OvershootInterpolator;
+          import android.view.animation.ScaleAnimation;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.BaseAdapter;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.GridView;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextClock;
+          import android.widget.TextView;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          public class MainActivity extends Activity {
+
+              static class App {
+                  String name;
+                  ComponentName component;
+                  Drawable icon;
+              }
+
+              private final List<App> allApps = new ArrayList<>();
+              private final List<App> shownApps = new ArrayList<>();
+              private SharedPreferences prefs;
+
+              private int bg, surface, primary, onPrimary, container, onSurface, muted;
+
+              private BlobView blobs;
+              private LinearLayout home, drawer, favorites;
+              private GridView grid;
+              private EditText search;
+              private TextView battery;
+              private AppAdapter adapter;
+              private boolean drawerOpen;
+              private LinearLayout recents, cards;
+              private boolean recentsOpen;
+              private float downX, downY;
+              private boolean atTopOnDown;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("desk", MODE_PRIVATE);
+                  loadColors();
+                  buildUi();
+                  animateEntrance();
+                  if (!prefs.getBoolean("asked", false)) {
+                      prefs.edit().putBoolean("asked", true).apply();
+                      home.postDelayed(this::showDeskChooser, 700);
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  blobs.start();
+                  updateBattery();
+                  loadApps();
+              }
+
+              @Override
+              protected void onPause() {
+                  blobs.stop();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  closeDrawer();
+                  closeRecents();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (recentsOpen) closeRecents();
+                  else if (drawerOpen) closeDrawer();
+              }
+
+              // ---------- Цвета Material You ----------
+
+              private void loadColors() {
+                  boolean dark = (getResources().getConfiguration().uiMode
+                          & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+                  int theme = prefs.getInt("theme", 0);
+                  if (theme == 0 && Build.VERSION.SDK_INT >= 31) {
+                      bg = getColor(dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
+                      surface = getColor(dark ? android.R.color.system_neutral1_800 : android.R.color.system_accent1_50);
+                      primary = getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600);
+                      onPrimary = getColor(dark ? android.R.color.system_accent1_800 : android.R.color.system_accent1_0);
+                      container = getColor(dark ? android.R.color.system_accent2_700 : android.R.color.system_accent2_100);
+                      onSurface = getColor(dark ? android.R.color.system_neutral1_50 : android.R.color.system_neutral1_900);
+                      muted = getColor(dark ? android.R.color.system_neutral2_200 : android.R.color.system_neutral2_700);
+                  } else {
+                      float[] hues = {265, 265, 140, 210, 335};
+                      float h = hues[theme % hues.length];
+                      bg = hsv(h, dark ? .18f : .03f, dark ? .09f : .99f);
+                      surface = hsv(h, dark ? .18f : .08f, dark ? .17f : .96f);
+                      primary = hsv(h, dark ? .30f : .60f, dark ? 1f : .62f);
+                      onPrimary = hsv(h, dark ? .70f : 0f, dark ? .35f : 1f);
+                      container = hsv(h, dark ? .40f : .18f, dark ? .34f : .96f);
+                      onSurface = hsv(h, .08f, dark ? .94f : .11f);
+                      muted = hsv(h, .12f, dark ? .76f : .32f);
+                  }
+                  Window w = getWindow();
+                  w.setStatusBarColor(bg);
+                  w.setNavigationBarColor(bg);
+                  w.setBackgroundDrawable(new ColorDrawable(bg));
+                  int flags = dark ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                  w.getDecorView().setSystemUiVisibility(flags);
+              }
+
+              private static int hsv(float h, float s, float v) {
+                  return Color.HSVToColor(new float[]{h, s, v});
+              }
+
+              // ---------- Интерфейс ----------
+
+              private void buildUi() {
+                  FrameLayout root = new FrameLayout(this);
+                  blobs = new BlobView(this, primary, container);
+                  root.addView(blobs, match());
+
+                  home = column();
+                  home.setPadding(dp(20), dp(12), dp(20), dp(16));
+
+                  LinearLayout top = row();
+                  top.setGravity(Gravity.END);
+                  top.addView(iconButton(R.drawable.i_recents, primary, onPrimary, 48, v -> openRecents()));
+                  View gap0 = new View(this);
+                  top.addView(gap0, new LinearLayout.LayoutParams(dp(10), 1));
+                  top.addView(iconButton(R.drawable.i_palette, container, onSurface, 48, v -> nextTheme()));
+                  View gap = new View(this);
+                  top.addView(gap, new LinearLayout.LayoutParams(dp(10), 1));
+                  top.addView(iconButton(R.drawable.i_home, container, onSurface, 48, v -> showDeskChooser()));
+                  home.addView(top);
+
+                  TextClock clock = new TextClock(this);
+                  clock.setFormat12Hour("h:mm");
+                  clock.setFormat24Hour("HH:mm");
+                  clock.setTextSize(84);
+                  clock.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  clock.setTextColor(primary);
+                  clock.setGravity(Gravity.CENTER);
+                  home.addView(clock, wide(8));
+
+                  TextClock date = new TextClock(this);
+                  date.setFormat12Hour("EEEE, d MMMM");
+                  date.setFormat24Hour("EEEE, d MMMM");
+                  date.setTextSize(18);
+                  date.setTextColor(onSurface);
+                  date.setGravity(Gravity.CENTER);
+                  home.addView(date, wide(0));
+
+                  LinearLayout chip = row();
+                  chip.setGravity(Gravity.CENTER);
+                  chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+                  chip.setBackground(round(container, 20));
+                  ImageView bi = new ImageView(this);
+                  bi.setImageResource(R.drawable.i_battery);
+                  bi.setImageTintList(ColorStateList.valueOf(onSurface));
+                  chip.addView(bi, new LinearLayout.LayoutParams(dp(18), dp(18)));
+                  battery = label("", 14, onSurface);
+                  battery.setPadding(dp(6), 0, 0, 0);
+                  chip.addView(battery);
+                  LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, -2);
+                  cp.gravity = Gravity.CENTER_HORIZONTAL;
+                  cp.topMargin = dp(12);
+                  home.addView(chip, cp);
+
+                  home.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
+
+                  favorites = column();
+                  home.addView(favorites, wide(0));
+
+                  LinearLayout pill = row();
+                  pill.setGravity(Gravity.CENTER_VERTICAL);
+                  pill.setPadding(dp(20), 0, dp(20), 0);
+                  pill.setBackground(ripple(surface, 28));
+                  ImageView si = new ImageView(this);
+                  si.setImageResource(R.drawable.i_search);
+                  si.setImageTintList(ColorStateList.valueOf(primary));
+                  pill.addView(si, new LinearLayout.LayoutParams(dp(24), dp(24)));
+                  TextView hint = label("Поиск приложений", 16, muted);
+                  hint.setPadding(dp(14), 0, 0, 0);
+                  pill.addView(hint);
+                  pill.setOnClickListener(v -> {
+                      openDrawer();
+                      search.requestFocus();
+                      InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                      search.postDelayed(() -> imm.showSoftInput(search, InputMethodManager.SHOW_IMPLICIT), 250);
+                  });
+                  LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-1, dp(56));
+                  pp.topMargin = dp(12);
+                  home.addView(pill, pp);
+
+                  LinearLayout dock = row();
+                  dock.setPadding(dp(8), dp(12), dp(8), dp(12));
+                  dock.setBackground(round(surface, 36));
+                  addDock(dock, R.drawable.i_phone, container, onSurface,
+                          v -> open(new Intent(Intent.ACTION_DIAL)));
+                  addDock(dock, R.drawable.i_message, container, onSurface,
+                          v -> open(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MESSAGING)));
+                  addDock(dock, R.drawable.i_apps, primary, onPrimary, v -> openDrawer());
+                  addDock(dock, R.drawable.i_globe, container, onSurface,
+                          v -> open(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)));
+                  addDock(dock, R.drawable.i_camera, container, onSurface,
+                          v -> open(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)));
+                  home.addView(dock, wide(12));
+
+                  root.addView(home, match());
+
+                  drawer = column();
+                  drawer.setBackgroundColor(bg);
+                  drawer.setPadding(dp(12), dp(12), dp(12), 0);
+                  drawer.setClickable(true);
+                  drawer.setVisibility(View.GONE);
+
+                  search = new EditText(this);
+                  search.setHint("Поиск…");
+                  search.setHintTextColor(muted);
+                  search.setTextColor(onSurface);
+                  search.setSingleLine(true);
+                  search.setPadding(dp(24), 0, dp(24), 0);
+                  search.setBackground(round(surface, 28));
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      public void onTextChanged(CharSequence s, int a, int b, int c) { filter(); }
+                      public void afterTextChanged(Editable s) { }
+                  });
+                  drawer.addView(search, new LinearLayout.LayoutParams(-1, dp(56)));
+
+                  grid = new GridView(this);
+                  grid.setNumColumns(4);
+                  grid.setVerticalSpacing(dp(12));
+                  grid.setPadding(0, dp(16), 0, dp(16));
+                  grid.setClipToPadding(false);
+                  grid.setVerticalScrollBarEnabled(false);
+                  adapter = new AppAdapter();
+                  grid.setAdapter(adapter);
+                  AnimationSet pop = new AnimationSet(true);
+                  pop.addAnimation(new ScaleAnimation(.6f, 1, .6f, 1, 1, .5f, 1, .5f));
+                  pop.addAnimation(new AlphaAnimation(0, 1));
+                  pop.setDuration(260);
+                  pop.setInterpolator(new DecelerateInterpolator());
+                  grid.setLayoutAnimation(new LayoutAnimationController(pop, .04f));
+                  drawer.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  root.addView(drawer, match());
+                  buildRecents(root);
+                  setContentView(root);
+              }
+
+              private void addDock(LinearLayout dock, int icon, int back, int tint, View.OnClickListener click) {
+                  FrameLayout cell = new FrameLayout(this);
+                  cell.addView(iconButton(icon, back, tint, 56, click),
+                          new FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER));
+                  dock.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+
+              private ImageView iconButton(int icon, int back, int tint, int size, View.OnClickListener click) {
+                  ImageView b = new ImageView(this);
+                  b.setImageResource(icon);
+                  b.setImageTintList(ColorStateList.valueOf(tint));
+                  int p = dp(size / 4);
+                  b.setPadding(p, p, p, p);
+                  b.setBackground(ripple(back, size * 0.36f));
+                  b.setOnClickListener(click);
+                  springy(b);
+                  b.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+                  return b;
+              }
+
+              // Пружинная анимация нажатия
+              private void springy(View v) {
+                  v.setOnTouchListener((view, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          view.animate().scaleX(.86f).scaleY(.86f).setInterpolator(new DecelerateInterpolator()).setDuration(90).start();
+                      } else if (e.getAction() == MotionEvent.ACTION_UP || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                          view.animate().scaleX(1).scaleY(1).setInterpolator(new OvershootInterpolator(4)).setDuration(280).start();
+                      }
+                      return false;
+                  });
+              }
+
+              private void animateEntrance() {
+                  for (int i = 0; i < home.getChildCount(); i++) {
+                      View v = home.getChildAt(i);
+                      v.setAlpha(0);
+                      v.setTranslationY(dp(40));
+                      v.animate().alpha(1).translationY(0).setStartDelay(60L * i).setDuration(450)
+                              .setInterpolator(new DecelerateInterpolator()).start();
+                  }
+              }
+
+              // ---------- Все приложения ----------
+
+              private void openDrawer() {
+                  if (drawerOpen) return;
+                  drawerOpen = true;
+                  drawer.animate().cancel();
+                  drawer.setVisibility(View.VISIBLE);
+                  drawer.setTranslationY(getResources().getDisplayMetrics().heightPixels * .5f);
+                  drawer.setAlpha(0);
+                  drawer.animate().translationY(0).alpha(1).setDuration(360)
+                          .setInterpolator(new DecelerateInterpolator(2)).withEndAction(null).start();
+                  grid.setSelection(0);
+                  grid.scheduleLayoutAnimation();
+              }
+
+              private void closeDrawer() {
+                  if (!drawerOpen) return;
+                  drawerOpen = false;
+                  InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                  imm.hideSoftInputFromWindow(search.getWindowToken(), 0);
+                  drawer.animate().translationY(getResources().getDisplayMetrics().heightPixels * .5f)
+                          .alpha(0).setDuration(240).withEndAction(() -> {
+                              drawer.setVisibility(View.GONE);
+                              search.setText("");
+                              search.clearFocus();
+                          }).start();
+              }
+
+              // Свайп вверх открывает приложения, свайп вниз закрывает
+              @Override
+              public boolean dispatchTouchEvent(MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                      downX = e.getX();
+                      downY = e.getY();
+                      atTopOnDown = !grid.canScrollVertically(-1);
+                  } else if (e.getAction() == MotionEvent.ACTION_UP && !recentsOpen) {
+                      float dx = e.getX() - downX, dy = e.getY() - downY;
+                      if (Math.abs(dy) > dp(90) && Math.abs(dy) > Math.abs(dx)) {
+                          if (dy < 0 && !drawerOpen) openDrawer();
+                          else if (dy > 0 && drawerOpen && atTopOnDown) closeDrawer();
+                      }
+                  }
+                  return super.dispatchTouchEvent(e);
+              }
+
+              private void loadApps() {
+                  new Thread(() -> {
+                      PackageManager pm = getPackageManager();
+                      Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                      List<App> found = new ArrayList<>();
+                      for (ResolveInfo r : pm.queryIntentActivities(main, 0)) {
+                          if (r.activityInfo.packageName.equals(getPackageName())) continue;
+                          App a = new App();
+                          a.name = r.loadLabel(pm).toString();
+                          a.component = new ComponentName(r.activityInfo.packageName, r.activityInfo.name);
+                          a.icon = r.loadIcon(pm);
+                          found.add(a);
+                      }
+                      found.sort((x, y) -> x.name.compareToIgnoreCase(y.name));
+                      runOnUiThread(() -> {
+                          allApps.clear();
+                          allApps.addAll(found);
+                          filter();
+                          showFavorites();
+                          if (recentsOpen) showRecents();
+                      });
+                  }).start();
+              }
+
+              private void filter() {
+                  String q = search.getText().toString().trim().toLowerCase();
+                  shownApps.clear();
+                  for (App a : allApps) {
+                      if (a.name.toLowerCase().contains(q)) shownApps.add(a);
+                  }
+                  adapter.notifyDataSetChanged();
+              }
+
+              private void showFavorites() {
+                  favorites.removeAllViews();
+                  Set<String> saved = prefs.getStringSet("fav", new HashSet<>());
+                  LinearLayout line = null;
+                  int n = 0;
+                  for (App a : allApps) {
+                      if (!saved.contains(a.component.flattenToString())) continue;
+                      if (n % 4 == 0) {
+                          line = row();
+                          line.setWeightSum(4);
+                          favorites.addView(line, wide(8));
+                      }
+                      line.addView(appCell(a, null), new LinearLayout.LayoutParams(0, -2, 1));
+                      n++;
+                      if (n == 8) break;
+                  }
+                  if (n == 0) {
+                      TextView tip = label("Удерживайте приложение, чтобы добавить сюда", 13, muted);
+                      tip.setGravity(Gravity.CENTER);
+                      favorites.addView(tip, wide(0));
+                  }
+              }
+
+              private View appCell(App a, View reuse) {
+                  LinearLayout cell;
+                  ImageView icon;
+                  TextView name;
+                  if (reuse == null) {
+                      cell = column();
+                      cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                      cell.setPadding(dp(4), dp(6), dp(4), dp(6));
+                      icon = new ImageView(this);
+                      cell.addView(icon, new LinearLayout.LayoutParams(dp(56), dp(56)));
+                      name = label("", 12, onSurface);
+                      name.setGravity(Gravity.CENTER);
+                      name.setSingleLine(true);
+                      name.setEllipsize(TextUtils.TruncateAt.END);
+                      cell.addView(name, wide(6));
+                  } else {
+                      cell = (LinearLayout) reuse;
+                      icon = (ImageView) cell.getChildAt(0);
+                      name = (TextView) cell.getChildAt(1);
+                  }
+                  icon.setImageDrawable(a.icon);
+                  name.setText(a.name);
+                  cell.setBackground(ripple(Color.TRANSPARENT, 20));
+                  cell.setOnClickListener(v -> launch(a, v));
+                  cell.setOnLongClickListener(v -> {
+                      showAppMenu(a);
+                      return true;
+                  });
+                  return cell;
+              }
+
+              private void launch(App a, View from) {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                          .setComponent(a.component)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                  prefs.edit().putLong("used_" + a.component.getPackageName(), System.currentTimeMillis()).apply();
+                  try {
+                      startActivity(i, android.app.ActivityOptions
+                              .makeScaleUpAnimation(from, 0, 0, from.getWidth(), from.getHeight()).toBundle());
+                  } catch (Exception e) {
+                      toast("Не удалось открыть");
+                  }
+              }
+
+              private void open(Intent i) {
+                  try {
+                      startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) {
+                      toast("Приложение не найдено");
+                  }
+              }
+
+              private void toast(String text) {
+                  android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show();
+              }
+
+              // ---------- Меню и выбор стола ----------
+
+              private void showAppMenu(App a) {
+                  String key = a.component.flattenToString();
+                  Set<String> fav = new HashSet<>(prefs.getStringSet("fav", new HashSet<>()));
+                  boolean isFav = fav.contains(key);
+                  Dialog d = new Dialog(this);
+                  LinearLayout box = sheet(a.name);
+                  box.addView(sheetButton(isFav ? "Убрать с рабочего стола" : "Добавить на рабочий стол", true, v -> {
+                      if (isFav) fav.remove(key);
+                      else if (fav.size() >= 8) toast("На столе уже 8 приложений");
+                      else fav.add(key);
+                      prefs.edit().putStringSet("fav", fav).apply();
+                      showFavorites();
+                      d.dismiss();
+                  }), wide(10));
+                  Uri uri = Uri.parse("package:" + a.component.getPackageName());
+                  box.addView(sheetButton("О приложении", false, v -> {
+                      d.dismiss();
+                      open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri));
+                  }), wide(10));
+                  box.addView(sheetButton("Удалить", false, v -> {
+                      d.dismiss();
+                      open(new Intent(Intent.ACTION_DELETE, uri));
+                  }), wide(10));
+                  showSheet(d, box);
+              }
+
+              private void showDeskChooser() {
+                  if (isFinishing()) return;
+                  Dialog d = new Dialog(this);
+                  LinearLayout box = sheet("Какой рабочий стол?");
+                  box.addView(sheetButton("Мой стол", true, v -> {
+                      d.dismiss();
+                      useMyDesk();
+                  }), wide(10));
+                  box.addView(sheetButton("Обычный стол", false, v -> {
+                      d.dismiss();
+                      useStockDesk();
+                  }), wide(10));
+                  showSheet(d, box);
+              }
+
+              private boolean isDefaultHome() {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+                  ResolveInfo r = getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+                  return r != null && r.activityInfo.packageName.equals(getPackageName());
+              }
+
+              private void useMyDesk() {
+                  if (isDefaultHome()) {
+                      toast("Мой стол уже выбран");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      RoleManager rm = getSystemService(RoleManager.class);
+                      if (rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
+                          startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_HOME), 1);
+                          return;
+                      }
+                  }
+                  open(new Intent(Settings.ACTION_HOME_SETTINGS));
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  // Если система не показала окно выбора, открываем настройки
+                  if (request == 2 && result == RESULT_OK) toast("Кэш очищен");
+                  if (request == 1 && result != RESULT_OK) open(new Intent(Settings.ACTION_HOME_SETTINGS));
+              }
+
+              private void useStockDesk() {
+                  if (isDefaultHome()) {
+                      toast("Выберите обычный рабочий стол в списке");
+                      open(new Intent(Settings.ACTION_HOME_SETTINGS));
+                      return;
+                  }
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+                  open(i);
+                  finish();
+              }
+
+              private void nextTheme() {
+                  int next = (prefs.getInt("theme", 0) + 1) % 5;
+                  prefs.edit().putInt("theme", next).apply();
+                  String[] names = {"Цвета системы", "Фиолетовая", "Зелёная", "Синяя", "Розовая"};
+                  toast(names[next]);
+                  recreate();
+              }
+
+              private LinearLayout sheet(String title) {
+                  LinearLayout box = column();
+                  box.setPadding(dp(24), dp(24), dp(24), dp(24));
+                  box.setBackground(round(surface, 32));
+                  TextView t = label(title, 22, onSurface);
+                  t.setGravity(Gravity.CENTER);
+                  box.addView(t, wide(0));
+                  return box;
+              }
+
+              private View sheetButton(String text, boolean filled, View.OnClickListener click) {
+                  TextView b = label(text, 16, filled ? onPrimary : onSurface);
+                  b.setGravity(Gravity.CENTER);
+                  b.setPadding(dp(16), dp(16), dp(16), dp(16));
+                  b.setBackground(ripple(filled ? primary : container, 28));
+                  b.setOnClickListener(click);
+                  springy(b);
+                  return b;
+              }
+
+              private void showSheet(Dialog d, View content) {
+                  d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  d.setContentView(content);
+                  d.show();
+                  Window w = d.getWindow();
+                  w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                  w.setLayout(getResources().getDisplayMetrics().widthPixels - dp(32), -2);
+                  w.setGravity(Gravity.BOTTOM);
+                  content.setTranslationY(dp(120));
+                  content.animate().translationY(0).setDuration(320)
+                          .setInterpolator(new OvershootInterpolator(1.2f)).start();
+              }
+
+              private void updateBattery() {
+                  Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  if (i == null) return;
+                  int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0);
+                  int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                  battery.setText(level * 100 / Math.max(scale, 1) + "%");
+              }
+
+              // ---------- Недавние ----------
+
+              private void buildRecents(FrameLayout root) {
+                  recents = column();
+                  recents.setBackgroundColor(bg);
+                  recents.setPadding(dp(20), dp(12), dp(20), dp(16));
+                  recents.setClickable(true);
+                  recents.setVisibility(View.GONE);
+
+                  LinearLayout head = row();
+                  head.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView title = label("Недавние", 30, onSurface);
+                  head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+                  head.addView(iconButton(R.drawable.i_close, container, onSurface, 48, v -> closeRecents()));
+                  recents.addView(head, wide(0));
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setVerticalScrollBarEnabled(false);
+                  cards = column();
+                  scroll.addView(cards, new FrameLayout.LayoutParams(-1, -2));
+                  LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, 0, 1);
+                  sp.topMargin = dp(8);
+                  recents.addView(scroll, sp);
+
+                  recents.addView(pillButton("Очистить кэш", R.drawable.i_clean, container, onSurface,
+                          v -> clearCache()), new LinearLayout.LayoutParams(-1, dp(56)));
+                  LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, dp(56));
+                  cp.topMargin = dp(10);
+                  recents.addView(pillButton("Закрыть все", R.drawable.i_close, primary, onPrimary,
+                          v -> closeAll()), cp);
+                  root.addView(recents, match());
+              }
+
+              private View pillButton(String text, int icon, int back, int tint, View.OnClickListener click) {
+                  LinearLayout b = row();
+                  b.setGravity(Gravity.CENTER);
+                  ImageView i = new ImageView(this);
+                  i.setImageResource(icon);
+                  i.setImageTintList(ColorStateList.valueOf(tint));
+                  b.addView(i, new LinearLayout.LayoutParams(dp(22), dp(22)));
+                  TextView t = label(text, 17, tint);
+                  t.setPadding(dp(10), 0, 0, 0);
+                  b.addView(t);
+                  b.setBackground(ripple(back, 28));
+                  b.setOnClickListener(click);
+                  springy(b);
+                  return b;
+              }
+
+              private void openRecents() {
+                  recentsOpen = true;
+                  recents.animate().cancel();
+                  recents.setVisibility(View.VISIBLE);
+                  recents.setAlpha(0);
+                  recents.setTranslationY(dp(80));
+                  recents.animate().alpha(1).translationY(0).setStartDelay(0).setDuration(300)
+                          .setInterpolator(new DecelerateInterpolator(2)).withEndAction(null).start();
+                  showRecents();
+              }
+
+              private void closeRecents() {
+                  if (!recentsOpen) return;
+                  recentsOpen = false;
+                  recents.animate().alpha(0).translationY(dp(80)).setStartDelay(0).setDuration(200)
+                          .withEndAction(() -> recents.setVisibility(View.GONE)).start();
+              }
+
+              private boolean hasUsageAccess() {
+                  AppOpsManager ops = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+                  return ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName())
+                          == AppOpsManager.MODE_ALLOWED;
+              }
+
+              // Когда каждое приложение открывали в последний раз
+              private Map<String, Long> lastUsed() {
+                  Map<String, Long> times = new HashMap<>();
+                  long now = System.currentTimeMillis();
+                  for (App a : allApps) {
+                      String pkg = a.component.getPackageName();
+                      long t = prefs.getLong("used_" + pkg, 0);
+                      if (t > 0) times.put(pkg, t);
+                  }
+                  if (hasUsageAccess()) {
+                      UsageStatsManager usm = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+                      UsageEvents events = usm.queryEvents(now - 24 * 60 * 60 * 1000L, now);
+                      UsageEvents.Event e = new UsageEvents.Event();
+                      while (events.hasNextEvent()) {
+                          events.getNextEvent(e);
+                          if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                              times.put(e.getPackageName(), e.getTimeStamp());
+                          }
+                      }
+                  }
+                  return times;
+              }
+
+              private void showRecents() {
+                  cards.removeAllViews();
+                  Map<String, Long> times = lastUsed();
+                  long cleared = prefs.getLong("cleared", 0);
+                  List<App> list = new ArrayList<>();
+                  Set<String> seen = new HashSet<>();
+                  for (App a : allApps) {
+                      String pkg = a.component.getPackageName();
+                      Long t = times.get(pkg);
+                      if (t != null && t > cleared && t > prefs.getLong("hide_" + pkg, 0) && seen.add(pkg)) {
+                          list.add(a);
+                      }
+                  }
+                  list.sort((x, y) -> Long.compare(times.get(y.component.getPackageName()),
+                          times.get(x.component.getPackageName())));
+
+                  if (!hasUsageAccess()) {
+                      TextView ask = label("Сейчас видно только то, что открыто с этого стола. "
+                              + "Нажмите сюда и разрешите доступ к истории использования.", 14, onSurface);
+                      ask.setPadding(dp(18), dp(14), dp(18), dp(14));
+                      ask.setBackground(ripple(surface, 24));
+                      ask.setOnClickListener(v -> open(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+                      cards.addView(ask, wide(8));
+                  }
+                  if (list.isEmpty()) {
+                      showEmpty();
+                      return;
+                  }
+                  int n = Math.min(list.size(), 15);
+                  for (int i = 0; i < n; i++) {
+                      App a = list.get(i);
+                      View card = recentCard(a, times.get(a.component.getPackageName()));
+                      cards.addView(card, wide(10));
+                      card.setAlpha(0);
+                      card.setTranslationY(dp(30));
+                      card.animate().alpha(1).translationY(0).setStartDelay(35L * i).setDuration(280).start();
+                  }
+              }
+
+              private void showEmpty() {
+                  TextView empty = label("Недавних задач нет", 18, muted);
+                  empty.setGravity(Gravity.CENTER);
+                  empty.setPadding(0, dp(120), 0, dp(40));
+                  empty.setTag("empty");
+                  cards.addView(empty, wide(0));
+              }
+
+              private View recentCard(App a, long time) {
+                  String pkg = a.component.getPackageName();
+                  LinearLayout card = row();
+                  card.setTag(pkg);
+                  card.setGravity(Gravity.CENTER_VERTICAL);
+                  card.setPadding(dp(16), dp(14), dp(12), dp(14));
+                  card.setBackground(ripple(surface, 28));
+
+                  ImageView icon = new ImageView(this);
+                  icon.setImageDrawable(a.icon);
+                  card.addView(icon, new LinearLayout.LayoutParams(dp(52), dp(52)));
+
+                  LinearLayout text = column();
+                  text.setPadding(dp(14), 0, dp(8), 0);
+                  TextView name = label(a.name, 17, onSurface);
+                  name.setSingleLine(true);
+                  name.setEllipsize(TextUtils.TruncateAt.END);
+                  text.addView(name);
+                  long min = Math.max(0, (System.currentTimeMillis() - time) / 60000);
+                  String ago = min < 1 ? "только что" : min < 60 ? min + " мин назад" : (min / 60) + " ч назад";
+                  text.addView(label(ago, 13, muted));
+                  card.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+
+                  card.addView(iconButton(R.drawable.i_close, container, onSurface, 40, v -> dismiss(card, 1)));
+                  card.setOnClickListener(v -> launch(a, v));
+                  swipeAway(card);
+                  return card;
+              }
+
+              // Смахивание карточки влево или вправо
+              private void swipeAway(View card) {
+                  float[] start = new float[2];
+                  boolean[] dragging = new boolean[1];
+                  card.setOnTouchListener((v, e) -> {
+                      float dx = e.getRawX() - start[0];
+                      float dy = e.getRawY() - start[1];
+                      switch (e.getAction()) {
+                          case MotionEvent.ACTION_DOWN:
+                              start[0] = e.getRawX();
+                              start[1] = e.getRawY();
+                              dragging[0] = false;
+                              return false;
+                          case MotionEvent.ACTION_MOVE:
+                              if (!dragging[0] && Math.abs(dx) > dp(16) && Math.abs(dx) > Math.abs(dy)) {
+                                  dragging[0] = true;
+                                  v.getParent().requestDisallowInterceptTouchEvent(true);
+                                  v.setPressed(false);
+                                  v.cancelLongPress();
+                              }
+                              if (dragging[0]) {
+                                  v.setTranslationX(dx);
+                                  v.setAlpha(Math.max(.2f, 1 - Math.abs(dx) / v.getWidth()));
+                              }
+                              return dragging[0];
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              if (!dragging[0]) return false;
+                              v.setPressed(false);
+                              if (e.getAction() == MotionEvent.ACTION_UP && Math.abs(dx) > v.getWidth() / 3f) {
+                                  dismiss(v, dx > 0 ? 1 : -1);
+                              } else {
+                                  v.animate().translationX(0).alpha(1).setStartDelay(0).setDuration(180).start();
+                              }
+                              return true;
+                          default:
+                              return false;
+                      }
+                  });
+              }
+
+              private void dismiss(View card, int direction) {
+                  String pkg = (String) card.getTag();
+                  hide(pkg);
+                  card.animate().translationX(direction * card.getWidth()).alpha(0).setStartDelay(0).setDuration(220)
+                          .withEndAction(() -> {
+                              cards.removeView(card);
+                              boolean left = false;
+                              for (int i = 0; i < cards.getChildCount(); i++) {
+                                  if (cards.getChildAt(i).getTag() != null) left = true;
+                              }
+                              if (!left) showEmpty();
+                          }).start();
+              }
+
+              private void hide(String pkg) {
+                  prefs.edit().putLong("hide_" + pkg, System.currentTimeMillis()).apply();
+                  // Android 14+ не даёт одному приложению останавливать другие
+                  if (Build.VERSION.SDK_INT < 34) {
+                      ((ActivityManager) getSystemService(Context.ACTIVITY_SERVICE)).killBackgroundProcesses(pkg);
+                  }
+              }
+
+              private void closeAll() {
+                  for (int i = 0; i < cards.getChildCount(); i++) {
+                      View v = cards.getChildAt(i);
+                      Object tag = v.getTag();
+                      if (tag != null && !"empty".equals(tag)) hide((String) tag);
+                      v.animate().translationX(v.getWidth()).alpha(0).setStartDelay(40L * i).setDuration(220).start();
+                  }
+                  prefs.edit().putLong("cleared", System.currentTimeMillis()).apply();
+                  cards.postDelayed(() -> {
+                      cards.removeAllViews();
+                      showEmpty();
+                      toast("Всё закрыто");
+                  }, 260 + 40L * cards.getChildCount());
+              }
+
+              // ---------- Очистка кэша ----------
+
+              private void clearCache() {
+                  if (Build.VERSION.SDK_INT < 30) {
+                      open(new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS));
+                      return;
+                  }
+                  if (Environment.isExternalStorageManager()) {
+                      try {
+                          startActivityForResult(new Intent(StorageManager.ACTION_CLEAR_APP_CACHE), 2);
+                      } catch (Exception e) {
+                          open(new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS));
+                      }
+                      return;
+                  }
+                  Dialog d = new Dialog(this);
+                  LinearLayout box = sheet("Очистка кэша");
+                  TextView info = label("Чтобы очищать кэш приложений, Android требует «Доступ ко всем файлам». "
+                          + "Разрешите его и нажмите «Очистить кэш» ещё раз.", 14, muted);
+                  info.setGravity(Gravity.CENTER);
+                  box.addView(info, wide(10));
+                  box.addView(sheetButton("Разрешить доступ", true, v -> {
+                      d.dismiss();
+                      open(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                  }), wide(14));
+                  box.addView(sheetButton("Открыть память телефона", false, v -> {
+                      d.dismiss();
+                      open(new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS));
+                  }), wide(10));
+                  showSheet(d, box);
+              }
+
+              // ---------- Мелочи ----------
+
+              private int dp(float v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private LinearLayout row() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.HORIZONTAL);
+                  return l;
+              }
+
+              private TextView label(String text, float size, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private GradientDrawable round(int color, float radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radius));
+                  return g;
+              }
+
+              private RippleDrawable ripple(int color, float radius) {
+                  return new RippleDrawable(ColorStateList.valueOf((primary & 0x00FFFFFF) | 0x55000000),
+                          round(color, radius), round(Color.WHITE, radius));
+              }
+
+              private FrameLayout.LayoutParams match() {
+                  return new FrameLayout.LayoutParams(-1, -1);
+              }
+
+              private LinearLayout.LayoutParams wide(int topMargin) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  p.topMargin = dp(topMargin);
+                  return p;
+              }
+
+              class AppAdapter extends BaseAdapter {
+                  public int getCount() { return shownApps.size(); }
+                  public Object getItem(int i) { return shownApps.get(i); }
+                  public long getItemId(int i) { return i; }
+                  public View getView(int i, View reuse, ViewGroup parent) {
+                      return appCell(shownApps.get(i), reuse);
+                  }
+              }
+          }
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_apps.xml")"
+          cat > "app/src/main/res/drawable/i_apps.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M4,8h4V4H4zM10,20h4v-4h-4zM4,20h4v-4H4zM4,14h4v-4H4zM10,14h4v-4h-4zM16,4v4h4V4zM10,8h4V4h-4zM16,14h4v-4h-4zM16,20h4v-4h-4z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_battery.xml")"
+          cat > "app/src/main/res/drawable/i_battery.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M15.67,4H14V2h-4v2H8.33C7.6,4 7,4.6 7,5.33v15.33C7,21.4 7.6,22 8.33,22h7.33c0.74,0 1.34,-0.6 1.34,-1.33V5.33C17,4.6 16.4,4 15.67,4z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_camera.xml")"
+          cat > "app/src/main/res/drawable/i_camera.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M9,2L7.17,4H4C2.9,4 2,4.9 2,6v12c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V6c0,-1.1 -0.9,-2 -2,-2h-3.17L15,2zM12,17c-2.76,0 -5,-2.24 -5,-5s2.24,-5 5,-5 5,2.24 5,5 -2.24,5 -5,5z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_clean.xml")"
+          cat > "app/src/main/res/drawable/i_clean.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M19,9l1.25,-2.75L23,5l-2.75,-1.25L19,1l-1.25,2.75L15,5l2.75,1.25zM11.5,9.5L9,4 6.5,9.5 1,12l5.5,2.5L9,20l2.5,-5.5L17,12zM19,15l-1.25,2.75L15,19l2.75,1.25L19,23l1.25,-2.75L23,19l-2.75,-1.25z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_close.xml")"
+          cat > "app/src/main/res/drawable/i_close.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M19,6.4L17.6,5 12,10.6 6.4,5 5,6.4 10.6,12 5,17.6 6.4,19 12,13.4 17.6,19 19,17.6 13.4,12z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_globe.xml")"
+          cat > "app/src/main/res/drawable/i_globe.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM11,19.93c-3.95,-0.49 -7,-3.85 -7,-7.93 0,-0.62 0.08,-1.21 0.21,-1.79L9,15v1c0,1.1 0.9,2 2,2zM17.9,17.39c-0.26,-0.81 -1,-1.39 -1.9,-1.39h-1v-3c0,-0.55 -0.45,-1 -1,-1H8v-2h2c0.55,0 1,-0.45 1,-1V7h2c1.1,0 2,-0.9 2,-2v-0.41c2.93,1.19 5,4.06 5,7.41 0,2.08 -0.8,3.97 -2.1,5.39z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_home.xml")"
+          cat > "app/src/main/res/drawable/i_home.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_message.xml")"
+          cat > "app/src/main/res/drawable/i_message.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M20,2H4C2.9,2 2,2.9 2,4v18l4,-4h14c1.1,0 2,-0.9 2,-2V4C22,2.900 21.100,2 20,2zM6,9h12v2H6zM14,14H6v-2h8zM18,8H6V6h12z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_palette.xml")"
+          cat > "app/src/main/res/drawable/i_palette.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M12,3a9,9 0,0 0,0 18c0.83,0 1.5,-0.67 1.5,-1.5 0,-0.39 -0.15,-0.74 -0.39,-1.01 -0.23,-0.26 -0.38,-0.61 -0.38,-0.99 0,-0.83 0.67,-1.5 1.5,-1.5H16c2.76,0 5,-2.24 5,-5 0,-4.42 -4.03,-8 -9,-8zM6.5,12a1.5,1.5 0,1 1,0.1 0zM9.5,8a1.5,1.5 0,1 1,0.1 0zM14.5,8a1.5,1.5 0,1 1,0.1 0zM17.5,12a1.5,1.5 0,1 1,0.1 0z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_phone.xml")"
+          cat > "app/src/main/res/drawable/i_phone.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M6.6,10.8c1.4,2.8 3.8,5.2 6.6,6.6l2.2,-2.2c0.3,-0.3 0.7,-0.4 1,-0.2 1.1,0.4 2.3,0.6 3.6,0.6 0.6,0 1,0.4 1,1V20c0,0.6 -0.4,1 -1,1C10.6,21 3,13.4 3,4c0,-0.6 0.4,-1 1,-1h3.5c0.6,0 1,0.4 1,1 0,1.3 0.2,2.5 0.6,3.6 0.1,0.3 0,0.7 -0.2,1z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_recents.xml")"
+          cat > "app/src/main/res/drawable/i_recents.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M4,6H2v14c0,1.1 0.9,2 2,2h14v-2H4zM20,2H8C6.9,2 6,2.9 6,4v12c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V4C22,2.9 21.1,2 20,2z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/i_search.xml")"
+          cat > "app/src/main/res/drawable/i_search.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19zM9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/ic_bg.xml")"
+          cat > "app/src/main/res/drawable/ic_bg.xml" <<'EOF_FILE'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#6750A4" />
+          </shape>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/drawable/ic_fg.xml")"
+          cat > "app/src/main/res/drawable/ic_fg.xml" <<'EOF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#EADDFF" android:pathData="M36,34h14a4,4 0,0 1,4 4v14a4,4 0,0 1,-4 4H36a4,4 0,0 1,-4 -4V38a4,4 0,0 1,4 -4zM58,52h14a4,4 0,0 1,4 4v14a4,4 0,0 1,-4 4H58a4,4 0,0 1,-4 -4V56a4,4 0,0 1,4 -4z" />
+              <path android:fillColor="#D0BCFF" android:pathData="M65,34a11,11 0,1 1,-0.1 0zM43,59a8,8 0,1 1,-0.1 0z" />
+          </vector>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml")"
+          cat > "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/values/styles.xml")"
+          cat > "app/src/main/res/values/styles.xml" <<'EOF_FILE'
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+          </resources>
+          EOF_FILE
+
+          mkdir -p "$(dirname "app/src/main/res/values-night/styles.xml")"
+          cat > "app/src/main/res/values-night/styles.xml" <<'EOF_FILE'
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar" />
+          </resources>
+          EOF_FILE
+
+          mkdir -p "$(dirname "build.gradle")"
+          cat > "build.gradle" <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_FILE
+
+          mkdir -p "$(dirname "settings.gradle")"
+          cat > "settings.gradle" <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MyDesk"
+          include ':app'
+          EOF_FILE
+
+      - name: Build APK
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk MyDesk.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MyDesk-apk
+          path: MyDesk.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" MyDesk.apk --title "MyDesk ${{ github.run_number }}" --notes "APK" --target "${{ github.sha }}"
